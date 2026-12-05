@@ -18,7 +18,7 @@ Campaign wiki pages are overwritten in place on every save and removed outright 
 
 ### Requirement: Revision Recording
 
-The system MUST record a revision, a full snapshot of a wiki page's `title` and stored `body` (GM secrets included), together with the acting user, a timestamp and whether the write was an autosave. A revision MUST be recorded when a page is created, when a save changes its title or body, when a revision is restored, and when renaming another page rewrites the page's body. A save that changes neither the title nor the body MUST NOT record a revision. Changes to other page fields (visibility, sharing, parent, icon, map choice, sort order) MUST NOT record a revision. Revisions MUST apply to every page type (note, session, map). The revision MUST be written in the same database transaction as the page change it records.
+The system MUST record a revision, a full snapshot of a wiki page's `title` and stored `body` (GM secrets included), together with the acting user, the API key the request authenticated with (null for a signed-in session; MCP requests carry their key), a timestamp and whether the write was an autosave. A revision MUST be recorded when a page is created, when a save changes its title or body, when a revision is restored, and when renaming another page rewrites the page's body. A save that changes neither the title nor the body MUST NOT record a revision. Changes to other page fields (visibility, sharing, parent, icon, map choice, sort order) MUST NOT record a revision. Revisions MUST apply to every page type (note, session, map). The revision MUST be written in the same database transaction as the page change it records.
 
 #### Scenario: Explicit save records a revision
 
@@ -59,6 +59,44 @@ An autosave MUST overwrite the page's latest revision, instead of recording a ne
 - **WHEN** a user's page autosaves at 12:00, the user presses Save at 12:02, and the page autosaves at 12:04
 - **THEN** three revisions exist: the 12:00 autosave, the 12:02 save, and a new autosave revision at 12:04
 
+### Requirement: Edit Conflict Guard
+
+A page update that sends `title` or `body` MUST also send the state it was based on, as `base_revision_id` (the latest revision id the caller read) or `base_body` (the existing guard). An update that sends neither MUST be refused with 422. When the base no longer matches (the page's latest revision is not `base_revision_id`, or the page body does not read as `base_body` to the caller), the update MUST be refused with 412, the page MUST be unchanged and no revision MUST be recorded. An autosave that coalesces into its own latest revision MUST be accepted with that revision's id as its base. Updates that send neither title nor body (icon, visibility, parent, sharing, map) MUST NOT require a base. The SPA MUST send `base_revision_id` on every title or body write.
+
+#### Scenario: Stale base
+
+- **WHEN** a user saves with `base_revision_id` R1 and the page's latest revision is R2
+- **THEN** the response is 412, the page is unchanged and no revision is recorded
+
+#### Scenario: Two editors
+
+- **WHEN** two sessions read a page at R1 and both save a new body with base R1
+- **THEN** exactly one save succeeds and the other receives 412
+
+#### Scenario: Missing base
+
+- **WHEN** an API-key client sends a body with neither `base_revision_id` nor `base_body`
+- **THEN** the response is 422 and the page is unchanged
+
+#### Scenario: Metadata without base
+
+- **WHEN** the author changes only the page's icon without a base
+- **THEN** the update succeeds
+
+### Requirement: Strict Page Update Payload
+
+The page create and update payloads MUST reject unknown fields with 422, so a misspelled field is never silently ignored. An absent `body` MUST leave the stored body unchanged and MUST NOT blank it.
+
+#### Scenario: Misspelled field
+
+- **WHEN** a client sends `{"bdy": "new text", "base_revision_id": "..."}`
+- **THEN** the response is 422 naming the unknown field, and the page is unchanged
+
+#### Scenario: Body omitted
+
+- **WHEN** a client updates only the title
+- **THEN** the stored body is unchanged
+
 ### Requirement: Revision Retention
 
 The system MUST keep every revision of a page that is not in the trash. Revisions of a page MUST be deleted only when the page itself is permanently deleted (by purge, by Delete Forever, or by deleting its campaign).
@@ -70,7 +108,7 @@ The system MUST keep every revision of a page that is not in the trash. Revision
 
 ### Requirement: Revision History Access
 
-Any user who can view a page MUST be able to list its revisions and read any one of them. A list entry MUST show the revision's author, first-recorded time, last-written time and whether it is an autosave. For a caller who is not the campaign GM, every revision title and body MUST be returned with GM secrets stripped, exactly as the page itself is returned to that caller. A user who cannot view the page MUST receive the same not-found response as for the page itself. Revisions of a page in the trash MUST NOT be reachable through the history endpoints.
+Any user who can view a page MUST be able to list its revisions and read any one of them. A list entry MUST show the revision's author, first-recorded time, last-written time, whether it is an autosave, whether it was made through an API key (with the key's name when the caller owns the key), and, for a restore, which revision it restored. Every page returned by the wiki API MUST include the id of its latest revision. For a caller who is not the campaign GM, every revision title and body MUST be returned with GM secrets stripped, exactly as the page itself is returned to that caller. A user who cannot view the page MUST receive the same not-found response as for the page itself. Revisions of a page in the trash MUST NOT be reachable through the history endpoints.
 
 #### Scenario: Player reads a revision
 
@@ -103,12 +141,12 @@ The system MUST provide a line-based comparison between any revision and either 
 
 ### Requirement: Revision Restore
 
-Only the page's author and the campaign GM MUST be able to restore a revision; every other user MUST receive 403. A restore MUST set the page's title and body from the revision and record a new, non-autosave revision; it MUST NOT delete or alter existing revisions. When the restoring user is not the campaign GM, the restore MUST be applied as if that user had saved the revision's text as they see it: the GM's current secrets in the page MUST be preserved and the revision's secrets MUST NOT be reinstated. A restore MUST re-resolve the page's links and apply the same title-uniqueness and inbound-link rewriting as a save. Restore MUST be refused on an archived campaign, as other writes are.
+Only the page's author and the campaign GM MUST be able to restore a revision; every other user MUST receive 403. A restore MUST set the page's title and body from the revision and record a new, non-autosave revision that references the restored revision; it MUST NOT delete or alter existing revisions. When the restoring user is not the campaign GM, the restore MUST be applied as if that user had saved the revision's text as they see it: the GM's current secrets in the page MUST be preserved and the revision's secrets MUST NOT be reinstated. A restore MUST re-resolve the page's links and apply the same title-uniqueness and inbound-link rewriting as a save. Restore MUST be refused on an archived campaign, as other writes are.
 
 #### Scenario: GM restores
 
 - **WHEN** the GM restores a revision from last week
-- **THEN** the page's title and body equal that revision's, and a new revision records the restore
+- **THEN** the page's title and body equal that revision's, and a new revision records the restore and names the revision it restored
 
 #### Scenario: Player author restores
 
@@ -256,12 +294,12 @@ This capability adds authenticated HTTP endpoints under the existing campaign AP
 | POST | /api/campaigns/{campaign_id}/wiki/trash/{page_id}/restore | Required | Restore a trashed page (author) |
 | DELETE | /api/campaigns/{campaign_id}/wiki/trash/{page_id} | Required | Delete Forever (author) |
 
-The existing `DELETE /api/campaigns/{campaign_id}/wiki/{page_id}` changes meaning to trash; its auth is unchanged. The trash window is set through the existing admin settings endpoint, which requires an admin.
+The existing `DELETE /api/campaigns/{campaign_id}/wiki/{page_id}` changes meaning to trash; its auth is unchanged. The existing `PUT /api/campaigns/{campaign_id}/wiki/{page_id}` gains the conflict guard and strict payload above; its auth is unchanged. The trash window is set through the existing admin settings endpoint, which requires an admin.
 
 - **Authentication**: Every endpoint above MUST require an authenticated user through the existing `get_current_user` dependency, and API keys MUST be subject to their existing permission model (`backend/api_keys.py`: the routes carry the campaigns tag, so GET needs Read and restore and Delete Forever need Write). Authorization MUST reuse the existing page view check for history reads, author-or-GM for revision restore, and author-only for trash operations. No endpoint is public.
 - **Rate limiting**: No new limit. The application limits authentication routes only (`docs/security.md` § "Auth rate limiting"); these routes are authenticated campaign routes like the rest of the wiki API. The compare endpoint MUST bound its work by refusing comparisons where either text exceeds the page body cap the wiki already enforces (`WIKI_BODY_MAX_LENGTH`, 1,000,000 characters).
 - **Security headers**: Per `docs/security.md` § "Security headers" — every response already carries the application CSP, `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy`. No deviation in this capability.
-- **Request body size limits**: The new POST and DELETE routes take no request body; any body sent MUST be ignored. The admin setting is a single bounded integer (1–3650).
+- **Request body size limits**: The new POST and DELETE routes take no request body; any body sent MUST be ignored. `base_body` keeps the existing `WIKI_BODY_MAX_LENGTH` cap. The admin setting is a single bounded integer (1–3650).
 - **CSRF protection**: Per the existing auth design (`backend/auth.py`, `get_current_user`) — the session cookie is accepted only on read methods, and every write needs the `Authorization` header the SPA adds. Restore and Delete Forever are writes and inherit this. No deviation.
 - **Redirect validation**: None of these endpoints redirect. The UI navigates only to in-app wiki routes built from page ids, never to URLs taken from revision content.
 

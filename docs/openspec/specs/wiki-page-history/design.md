@@ -33,7 +33,7 @@ Constraints from the codebase:
 
 ### Revision table
 
-**Choice**: A new `wiki_page_revisions` table: `id`, `page_id` (FK, indexed with `created_at`), `campaign_id` (indexed), `title`, `body` (Text), `author_id` (nullable FK to users, so a revision survives its author's account removal), `is_autosave`, `created_at` (first recorded), `updated_at` (last written, differs only for a coalesced autosave).
+**Choice**: A new `wiki_page_revisions` table: `id`, `page_id` (FK, indexed with `created_at`), `campaign_id` (indexed), `title`, `body` (Text), `author_id` (nullable FK to users, so a revision survives its author's account removal), `api_key_id` (nullable, copied from `CurrentUser.api_key_id`, which API-key and MCP requests both set; not a foreign key, so deleting a key keeps the record), `restored_from_id` (nullable, the revision a restore copied), `is_autosave`, `created_at` (first recorded), `updated_at` (last written, differs only for a coalesced autosave).
 **Rationale**: One row is one restorable state, written with the same SQL on both dialects. `campaign_id` lets campaign deletion and purge remove revisions with one indexed delete.
 **Alternatives considered**:
 - Store revisions as JSON on the page row: unbounded row growth and no way to list metadata without loading every body.
@@ -45,6 +45,14 @@ Constraints from the codebase:
 **Rationale**: Every caller already holds the page and the session inside the request's transaction, so the revision commits or rolls back with the page. Comparing against the latest revision, rather than tracking which request fields were sent, is what makes "metadata-only save records nothing" hold for every caller, including templates, imports and the MCP `create_wiki_page` tool, which all go through `create_page`.
 **Alternatives considered**:
 - SQLAlchemy `before_flush` event on `WikiPage`: catches every write automatically, but has no access to the acting user or the autosave flag, and fires on sort-order and parent changes that must not record revisions.
+
+### Conflict guard on revision ids
+
+**Choice**: `WikiPageUpdate` gains `base_revision_id`; the page summary returns `revision_id` (the latest revision). `update_page` requires `base_revision_id` or `base_body` whenever `title` or `body` is sent (422 otherwise), checks it against the latest revision under the same lock coalescing takes, and refuses a mismatch with the existing 412. Both create and update schemas set Pydantic `extra="forbid"`. The SPA's `usePageSaver` / `pageFields` send `base_revision_id` (replacing `base_body`) and update it from each response; `WikiView` already sends no title or body, so its icon, visibility and move calls are unaffected.
+**Rationale**: The existing `base_body` guard is optional, so an API-key script or a future agent tool is one omitted argument away from last-write-wins, and versioning would then faithfully record an overwrite nobody intended. A revision id is cheaper than echoing up to a megabyte of body back, and it exists now. `base_body` stays accepted so the change does not strand clients that already send it.
+**Alternatives considered**:
+- Keep the guard optional: no breaking change, but no guarantee either; rejected.
+- Revision ids only, dropping `base_body`: cleaner, but breaks clients that already do the right thing.
 
 ### Autosave coalescing
 
@@ -115,6 +123,8 @@ erDiagram
         string title
         text body "stored with GM secrets"
         string author_id FK "nullable"
+        string api_key_id "nullable, set for API key and MCP"
+        string restored_from_id "nullable"
         bool is_autosave
         datetime created_at "first recorded"
         datetime updated_at "last written"
@@ -127,10 +137,14 @@ sequenceDiagram
     participant API as wiki routes
     participant H as record_revision
     participant DB as Database
-    UI->>API: PUT page (body, autosave)
-    API->>API: permission + secret merge (unchanged)
+    UI->>API: PUT page (body, base_revision_id, autosave)
+    API->>API: permission check
+    API->>DB: latest revision (locked)
+    alt base is not latest
+        API-->>UI: 412, nothing written
+    end
+    API->>API: secret merge (unchanged)
     API->>H: record_revision(page, user, autosave)
-    H->>DB: latest revision (locked)
     alt title and body unchanged
         H-->>API: nothing to record
     else autosave, same user, within 10 min of latest autosave
@@ -148,6 +162,7 @@ sequenceDiagram
 
 - **A read site misses the live filter and leaks a trashed page** → the `live_pages` helper plus the call-site guard test; trashed slugs use a reserved form so even a missed filter cannot resolve a `[[link]]` to a trashed page.
 - **Storage growth on long, often-edited pages** → coalescing bounds autosave revisions to one per 10 minutes of editing; keep-all is a deliberate deferral, and a cap can be added later without a schema change.
+- **Requiring a base breaks API-key scripts that omit it, and strict payloads break clients that send extra fields** → call both out in `CHANGELOG.md` and `docs/api.md`; the error says which field is missing or unknown. Check the SPA's own payloads against the strict schema in the frontend tests before release.
 - **Coalescing race between two tabs autosaving the same page** → the latest-revision read is locked inside the write transaction; SQLite's single writer serialises it already.
 - **Baseline migration time on large installs** → batched inserts; one revision per page is a single pass over `wiki_pages`.
 - **Restore-from-trash surprises users who expect children back** → the trash list and restore confirmation say that child pages stayed where they were moved.
@@ -157,7 +172,7 @@ sequenceDiagram
 
 1. Alembic migration: create `wiki_page_revisions`, add `wiki_pages.deleted_at` with an index, insert baseline revisions. Downgrade drops the table and column, permanently deleting any trashed pages first.
 2. Ship the backend (revision recording, history and trash routes, live filter, purge worker, setting) and the UI together; the delete route switches to trash in the same release.
-3. Note in `CHANGELOG.md` and `docs/campaigns.md` that delete now goes to a trash for 90 days by default, and document the admin setting in `docs/settings.md`.
+3. Note in `CHANGELOG.md` the breaking API changes (a base is required on title or body updates; unknown fields are rejected) and, there and in `docs/campaigns.md`, that delete now goes to a trash for 90 days by default. Document the admin setting in `docs/settings.md` and the new fields in `docs/api.md`.
 
 Rollback before any trash has been purged is lossless for live pages; pages in the trash at downgrade time are deleted.
 

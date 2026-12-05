@@ -34,14 +34,15 @@ Chosen option: "Full-snapshot revisions table", with deleted pages moved to a tr
 
 The decision in detail:
 
-1. **What is versioned.** Wiki pages (`WikiPage`) of every `page_type` (note, session, map). A revision snapshots the page's `title` and full stored `body`, secrets included, plus who made it and when. Visibility, sharing, parent, icon and map choice are not versioned; templates are out of scope.
+1. **What is versioned.** Wiki pages (`WikiPage`) of every `page_type` (note, session, map). A revision snapshots the page's `title` and full stored `body`, secrets included, plus who made it, when, the API key it came through (null for a signed-in session; MCP calls carry their key too, so agent edits are attributable), and, for a restore, the revision it restored. Visibility, sharing, parent, icon and map choice are not versioned; templates are out of scope.
 2. **When a revision is written.** On create, on every save that changes the title or body, on restore, and on the bodies `rewrite_inbound_titles` changes when another page is renamed (attributed to the user who renamed it). A save that changes neither field writes nothing.
 3. **Autosave coalescing.** An autosave by the same user within about 10 minutes of the page's latest revision overwrites that revision instead of adding one. An explicit Save always starts a new revision, so the last state before each Save is always kept.
 4. **Retention.** All revisions of a live page are kept. A cap can be added later if storage becomes a problem.
 5. **Who sees and restores history.** Anyone who can read a page can list and view its revisions; non-GMs receive each revision through `strip_gm_secrets`, exactly as they receive the page. Only the page's author and the campaign GM can restore a revision, so a player can never roll back secrets the GM added later. A restore writes a new revision; history is never rewritten.
 6. **Trash.** Deleting a page sets `deleted_at` instead of removing the row. A trashed page leaves every list, search, link resolution, MCP tool and export. Today's delete side effects still happen at trash time: children are lifted to the page's parent, pins pointing at it are released, and inbound link rows are rebuilt. Only the author, who alone may delete today, can see their trash and restore from it.
 7. **Restore from trash.** Restores the page only: it returns under its old parent if that page is still live, otherwise at the top level, and links are re-resolved. Lifted children and released pins stay where they are. If a live page has taken its slug meanwhile, the restored page gets a unique slug the same way a create does.
-8. **Purge.** A scheduled job hard-deletes trashed pages, and their revisions, once `deleted_at` is older than the configured window (default 90 days). Deleting a campaign still deletes all of its pages and revisions immediately.
+8. **Edit conflicts.** The existing optional `base_body` guard (412 when the page no longer matches) becomes mandatory: any update that sends a title or body MUST also send the revision it was based on (`base_revision_id`) or `base_body`, and the page update payload rejects unknown fields. Two editors who read the same page can no longer silently overwrite each other, and history never records a write the author did not intend over someone else's.
+9. **Purge.** A scheduled job hard-deletes trashed pages, and their revisions, once `deleted_at` is older than the configured window (default 90 days). Deleting a campaign still deletes all of its pages and revisions immediately.
 
 ### Consequences
 
@@ -53,11 +54,13 @@ The decision in detail:
 * Bad, because "deleted" now has two meanings, so every query over `wiki_pages` must exclude trashed rows. A missed filter leaks a trashed page into a list, a link or an MCP answer, and the existing queries are spread across the wiki routers, helpers, map code and the MCP server.
 * Bad, because restore from trash is not a full undo: children lifted and pins released at trash time are not put back.
 * Bad, because coalescing means intermediate autosaved states within the window are not individually recoverable.
+* Bad, because requiring a base on title and body updates is a breaking change for API-key scripts that omit it, and rejecting unknown fields breaks any client that sends extras.
 * Neutral, because keeping every revision forever is a deliberate deferral; a large, long-running campaign may eventually need a cap.
 
 ### Confirmation
 
 * Backend tests cover: a revision on create and on each Save; autosaves coalescing within the window and starting a new revision after it; a player listing history receives no secrets; a player's restore is refused and the author's and GM's succeed; restore writes a new revision; a trashed page is absent from list, search, link resolution and the MCP tools; restore-from-trash parent and slug fallbacks; the purge job removes only pages past the window.
+* Backend tests cover the conflict guard: a stale base gets 412 with the page unchanged and no revision written; of two saves from the same base exactly one succeeds; a title or body update with no base gets 422; an unknown field gets 422; an API-key or MCP edit records its key on the revision.
 * A migration test runs the new revision table and `deleted_at` column on both SQLite and PostgreSQL.
 * Code that reads or writes revisions or the trash carries a `Governing: ADR-0001` comment, so `/sdd:check` can trace it.
 
@@ -140,6 +143,11 @@ flowchart TD
 
 * Q5 Retention for live pages: keep all, cap per page, or age out? Answer: keep all.
 * Q6 Restore from trash: page only, or also undo the lifted children and released pins? Answer: page only.
+
+**Round 3** (after review of the ADR against suggestions from another agent session on agent-driven wiki editing)
+
+* Q7 Adopt: record the API key on each revision, link a restore to the revision it restored, reject unknown fields on page update. Not adopted now: a rule for future MCP edit tools.
+* Q8 Conflict guard: add `base_revision_id` and require it or `base_body` whenever title or body is sent.
 
 Defaults taken without a question: versioning covers `title` and `body` of all wiki pages and no other fields; link rewrites caused by renaming another page create revisions on the affected pages.
 
