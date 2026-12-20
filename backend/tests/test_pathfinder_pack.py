@@ -26,7 +26,16 @@ _PACK_DIR = os.path.join(_REPO, "content-packs", "pf2e-player-core")
 
 pytestmark = community_addons.marks(_SHEET, _PACK_DIR)
 
+# The core types the test must always find. The sheet may declare more (the gear
+# for Bulk and investment is an `item` type), so every check that walks the
+# whole pack reads the sheet's own content_types rather than this list.
+# Governing: ADR-0002 (pack contract tests read declared content types),
+# SPEC-0002 REQ "Declared Content Types Drive the Pack Checks"
 TYPES = ["ancestry", "heritage", "background", "class", "feature", "feat", "spell"]
+
+
+def _declared(document: dict) -> list[str]:
+    return list(document["content_types"])
 
 
 def _rows(content_type: str) -> list[dict]:
@@ -67,7 +76,8 @@ class TestThePackFitsTheSheet:
             for name in os.listdir(_PACK_DIR)
             if name.endswith(".json") and not name.startswith("_")
         }
-        assert files == set(document["content_types"]) == set(TYPES)
+        assert set(TYPES) <= set(document["content_types"])
+        assert files == set(document["content_types"])
 
     @pytest.mark.parametrize("content_type", TYPES)
     def test_the_sheet_declares_every_property(self, pf, content_type):
@@ -77,28 +87,46 @@ class TestThePackFitsTheSheet:
             assert set(row) - {"_id"} <= declared, row["_id"]
 
     def test_ids_are_unique_across_the_whole_pack(self, pf):
+        document, _ = pf
         seen: dict = {}
-        for type_name in TYPES:
+        for type_name in _declared(document):
             for row in _rows(type_name):
                 assert row["_id"] not in seen, (row["_id"], seen.get(row["_id"]), type_name)
                 seen[row["_id"]] = type_name
 
-    def test_no_foundry_markup_survives(self):
+    def test_no_foundry_markup_survives(self, pf):
         # Foundry's macros and HTML are converted to plain text on the way in.
-        for type_name in TYPES:
+        document, _ = pf
+        for type_name in _declared(document):
             for row in _rows(type_name):
                 assert not re.search(r"@\w+\[|\[\[/|<\w", row["description"]), row["_id"]
 
-    def test_carries_rules_text_only(self):
+    def test_carries_rules_text_only(self, pf):
         # Paizo's world is Reserved Material under ORC: no deity, place or
         # plane should reach a table through this pack.
+        document, _ = pf
         setting = re.compile(r"\b(Golarion|Inner Sea|Absalom|Pharasma|Sarenrae|Desna|Nethys|"
                              r"First World|Netherworld|Cheliax|Andoran|Pathfinder Society)\b")
-        for type_name in TYPES:
+        for type_name in _declared(document):
             for row in _rows(type_name):
                 for value in row.values():
                     if isinstance(value, str):
                         assert not setting.search(value), (row["_id"], value[:80])
+
+    def test_items_are_well_formed_when_the_sheet_declares_them(self, pf):
+        # Governing: ADR-0002, SPEC-0002 REQ "Item Rows Are Checked When Declared"
+        # community-add-ons releases before the item type have no item.json, so
+        # this skips there. The reason must not be community_addons.MISSING, or
+        # REQUIRE_COMMUNITY_ADDONS would turn the skip into a failure.
+        document, _ = pf
+        if "item" not in document["content_types"]:
+            pytest.skip("the pathfinder-2e sheet declares no item content type")
+        declared = set(document["content_types"]["item"]["fields"])
+        rows = _rows("item")
+        assert rows
+        for row in rows:
+            assert row.get("_id") and row.get("name"), row
+            assert set(row) - {"_id"} <= declared, (row["_id"], set(row) - {"_id"} - declared)
 
     def test_ancestries_and_classes_describe_their_rules_not_their_colour(self):
         dwarf = next(r for r in _rows("ancestry") if r["_id"] == "dwarf")
@@ -112,7 +140,7 @@ class TestThePackFitsTheSheet:
         db = SessionLocal()
         try:
             pack = packs.load_pack(db, _PACK_DIR, schema_document=document)
-            assert pack.entry_count == sum(len(_rows(t)) for t in TYPES)
+            assert pack.entry_count == sum(len(_rows(t)) for t in _declared(document))
             assert pack.license == "ORC"
             assert "Pathfinder Player Core © 2023, Paizo Inc." in pack.attribution
         finally:
@@ -278,7 +306,11 @@ class TestPathfinderWarnings:
         assert any("heritage" in w for w in warnings)
 
     def test_a_versatile_heritage_suits_any_ancestry(self, pf):
-        assert not self._warnings(pf, ancestry={"_ref": "dwarf"}, heritage={"_ref": "aiuvarin"})
+        # Only the heritage warning is in question: the sheet's other rules (an
+        # attribute the ancestry boosts left at 0, say) may warn on this bare pick.
+        # Governing: SPEC-0002 design "Warning tests assert on the warning they test"
+        warnings = self._warnings(pf, ancestry={"_ref": "dwarf"}, heritage={"_ref": "aiuvarin"})
+        assert not any("heritage" in w for w in warnings), warnings
 
     def test_a_first_level_attribute_above_four_warns(self, pf):
         assert self._warnings(pf, level=1, strength=5)
