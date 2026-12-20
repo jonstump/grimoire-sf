@@ -308,7 +308,7 @@ class TestPathfinderWarnings:
     def test_a_versatile_heritage_suits_any_ancestry(self, pf):
         # Only the heritage warning is in question: the sheet's other rules (an
         # attribute the ancestry boosts left at 0, say) may warn on this bare pick.
-        # Governing: ADR-0002 (no lockstep with the sheet's other additions)
+        # Governing: SPEC-0002 design "Warning tests assert on the warning they test"
         warnings = self._warnings(pf, ancestry={"_ref": "dwarf"}, heritage={"_ref": "aiuvarin"})
         assert not any("heritage" in w for w in warnings), warnings
 
