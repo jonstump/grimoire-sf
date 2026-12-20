@@ -34,8 +34,13 @@ Grimoire's community-add-ons contract tests (`backend/tests/community_addons.py`
 
 ### Per-type property check parametrizes over core types only
 
-**Choice**: `test_the_sheet_declares_every_property` stays parametrized over `TYPES`, and the new `item` test covers `item`. The ID uniqueness, markup and rules-text scans iterate all declared types. The markup scan reads `description` with `.get`, since an item row may have no description.
+**Choice**: `test_the_sheet_declares_every_property` stays parametrized over `TYPES`, and the new `item` test covers `item`. The ID uniqueness, markup and rules-text scans iterate all declared types.
 **Rationale**: Parametrize ids are computed at collection time. Reading the sheet there would run file I/O at import even when the checkout is missing (the module's `pytestmark` skip only applies once collection succeeds).
+
+### Warning tests assert on the warning they test
+
+**Choice**: `test_a_versatile_heritage_suits_any_ancestry` asserts that no warning mentions a heritage, like its sibling `test_a_heritage_from_another_ancestry_warns`, instead of asserting that there are no warnings at all.
+**Rationale**: The rules checker in jonstump/community-add-ons-sf PR #143 adds sheet validators (an unset attribute that the ancestry boosts now warns). A test that requires zero warnings breaks whenever the sheet gains an unrelated validator, which is the same cross-repo lockstep that ADR-0002 removes for content types.
 
 ## Architecture
 
@@ -60,4 +65,4 @@ flowchart TD
 
 ## Open Questions
 
-- Should rows in `item.json` be required to carry a `description`, like the other types? The markup scan tolerates its absence for now.
+- Should the `item` check also require a `description`, like the markup scan assumes for every row? All 221 rows in PR #143 carry one, so the scan covers it today.
